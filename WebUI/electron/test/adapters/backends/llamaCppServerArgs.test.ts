@@ -5,7 +5,9 @@ vi.mock('electron', () => ({
   net: {},
 }))
 
+const { withoutLoadFlags } = await import('../../../adapters/backends/llamaCppPhison.ts')
 const {
+  LLAMACPP_DEFAULT_PARAMETERS,
   buildLlmServerArgs,
   parseLlamaCppBuildNumber,
   sanitizeUserLlamaCppParameters,
@@ -90,6 +92,18 @@ describe('parseLlamaCppBuildNumber', () => {
 // The flags a model asks for come from `models.json`, which the app also
 // refreshes from a remote repo — so they are sanitized exactly like the user's,
 // and they are placed where a hand-written flag can still override them.
+// The startup-parameter box starts from these defaults, so a saved string carries --no-mmap.
+// NXWXB309 refuses it as an invalid argument; the aiDAPTIV build must not be given it.
+describe('the default parameters on the aiDAPTIV build', () => {
+  it('lose exactly the load flag NXWXB309 refuses', () => {
+    const { args, dropped } = withoutLoadFlags(splitParameterString(LLAMACPP_DEFAULT_PARAMETERS))
+    expect(dropped).toEqual(['--no-mmap'])
+    expect(args).toEqual(
+      splitParameterString(LLAMACPP_DEFAULT_PARAMETERS).filter((arg) => arg !== '--no-mmap'),
+    )
+  })
+})
+
 describe('buildLlmServerArgs', () => {
   const base = {
     modelPath: '/models/qwen.gguf',

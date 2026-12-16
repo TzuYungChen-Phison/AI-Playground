@@ -1157,12 +1157,47 @@ export class LlamaCppBackendService implements ApiService {
       info: (message: string) => this.appLogger.info(message, this.name),
       warn: (message: string) => this.appLogger.warn(message, this.name),
     }
+    const build = { supportsLoadMode: await this.ssdOffloadSupportsLoadMode() }
     for (const configPath of [
       this.llamaCppSsdOffloadConfigPath,
       this.llamaCppSsdOffloadEmbeddingConfigPath,
     ]) {
-      await llamaCppPhison.reconcileSsdOffloadConfig(configPath, this.serviceDir, logger)
+      await llamaCppPhison.reconcileSsdOffloadConfig(configPath, this.serviceDir, logger, build)
     }
+  }
+
+  /**
+   * Asks the installed aiDAPTIV build; with none installed, the one a setup will fetch has it.
+   * Undefined when the build cannot be asked, so a failed probe rewrites nothing.
+   */
+  private async ssdOffloadSupportsLoadMode(): Promise<boolean | undefined> {
+    const binDir = this.llamaCppDirForVariant('ssd-offload')
+    const exe = path.join(binDir, binary('llama-server'))
+    if (!filesystem.existsSync(exe)) return true
+    try {
+      const { stdout } = await execFileAsync(exe, ['--help'], {
+        cwd: binDir,
+        timeout: 30000,
+        windowsHide: true,
+        maxBuffer: 8 * 1024 * 1024,
+      })
+      return stdout.includes('--load-mode')
+    } catch (error) {
+      this.appLogger.warn(`Could not read the aiDAPTIV build's options: ${error}`, this.name)
+      return undefined
+    }
+  }
+
+  /** NXWXB309 refuses the old load flags outright, and the aiDAPTIV config decides instead. */
+  private withoutLoadFlags(args: string[]): string[] {
+    const { args: kept, dropped } = llamaCppPhison.withoutLoadFlags(args)
+    if (dropped.length > 0) {
+      this.appLogger.warn(
+        `Not passing ${dropped.join(' ')} to the aiDAPTIV build: ${llamaCppPhison.LLAMACPP_SSD_OFFLOAD_CONFIG_NAME} sets how it loads models`,
+        this.name,
+      )
+    }
+    return kept
   }
 
   /**
@@ -1508,11 +1543,14 @@ export class LlamaCppBackendService implements ApiService {
       // to the Phison build without it. Appending it here makes the LLM server
       // as robust to that as the embedding server already was; a `--config-file`
       // the user did type still wins, since withConfigFileArg rewrites in place.
+      const isSsdOffload = llamaCppPhison.isSsdOffloadVariant(this.llamaCppBuildVariant)
       const userParameters = withCpuDeviceParameters(
-        llamaCppPhison.isSsdOffloadVariant(this.llamaCppBuildVariant)
-          ? llamaCppPhison.withConfigFileArg(
-              sanitizedParameters,
-              this.getRelativeSsdOffloadConfigPath(),
+        isSsdOffload
+          ? this.withoutLoadFlags(
+              llamaCppPhison.withConfigFileArg(
+                sanitizedParameters,
+                this.getRelativeSsdOffloadConfigPath(),
+              ),
             )
           : sanitizedParameters,
         this.selectedDevice(),
@@ -1521,9 +1559,12 @@ export class LlamaCppBackendService implements ApiService {
       // speculative decoding off a model's own MTP head. Sanitized like the
       // user's, because the catalog can be refreshed from a remote repo. They
       // go first so a flag the user typed by hand still wins.
-      const modelParameters = sanitizeUserLlamaCppParameters(modelArgs ?? '', (msg) =>
+      const requestedModelParameters = sanitizeUserLlamaCppParameters(modelArgs ?? '', (msg) =>
         this.appLogger.warn(msg, this.name, true),
       )
+      const modelParameters = isSsdOffload
+        ? this.withoutLoadFlags(requestedModelParameters)
+        : requestedModelParameters
       if (modelParameters.length > 0) {
         this.appLogger.info(
           `Model ${modelRepoId} requests llama-server flags: ${modelParameters.join(' ')}`,
@@ -1695,9 +1736,11 @@ export class LlamaCppBackendService implements ApiService {
       // the LLM server for the lifetime of the embedding process.
       const userParameters = withCpuDeviceParameters(
         isSsdOffload
-          ? llamaCppPhison.withConfigFileArg(
-              sanitizedParameters,
-              this.getRelativeSsdOffloadEmbeddingConfigPath(),
+          ? this.withoutLoadFlags(
+              llamaCppPhison.withConfigFileArg(
+                sanitizedParameters,
+                this.getRelativeSsdOffloadEmbeddingConfigPath(),
+              ),
             )
           : sanitizedParameters,
         this.selectedDevice(),

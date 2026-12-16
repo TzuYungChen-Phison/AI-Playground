@@ -25,6 +25,7 @@ import {
   ssdOffloadBuildFromProductVersion,
   ssdOffloadBuildFromUrl,
   withConfigFileArg,
+  withoutLoadFlags,
 } from '../../../adapters/backends/llamaCppPhison'
 
 const tempDirs: string[] = []
@@ -209,6 +210,73 @@ describe('llamaCppPhison helpers', () => {
   })
 
   describe('reconcileSsdOffloadConfig', () => {
+    it('moves mmap to load_mode for a build that takes --load-mode, and back for one that does not', async () => {
+      const serviceDir = createServiceDir()
+      const configPath = getSsdOffloadConfigPath(serviceDir)
+      filesystem.ensureDirSync(serviceDir)
+      const aidaptiv = {
+        debug_log_path: serviceDir,
+        cache_kv_offload_gb: -1,
+        vram_experts_cached_gb: -1,
+      }
+      filesystem.writeJsonSync(configPath, { common: { mmap: false, threads: 10 }, aidaptiv })
+
+      await reconcileSsdOffloadConfig(configPath, serviceDir, undefined, { supportsLoadMode: true })
+      expect(filesystem.readJsonSync(configPath).common).toEqual({ threads: 10, load_mode: 'none' })
+
+      await reconcileSsdOffloadConfig(configPath, serviceDir, undefined, {
+        supportsLoadMode: false,
+      })
+      expect(filesystem.readJsonSync(configPath).common).toEqual({ threads: 10, mmap: false })
+    })
+
+    it('leaves mmap and load_mode alone when the build could not be asked', async () => {
+      const serviceDir = createServiceDir()
+      const configPath = getSsdOffloadConfigPath(serviceDir)
+      filesystem.ensureDirSync(serviceDir)
+      const aidaptiv = {
+        debug_log_path: serviceDir,
+        cache_kv_offload_gb: -1,
+        vram_experts_cached_gb: -1,
+      }
+      const unknown = { supportsLoadMode: undefined }
+
+      filesystem.writeJsonSync(configPath, { common: { mmap: false, threads: 10 }, aidaptiv })
+      await reconcileSsdOffloadConfig(configPath, serviceDir, undefined, unknown)
+      expect(filesystem.readJsonSync(configPath).common).toEqual({ mmap: false, threads: 10 })
+
+      filesystem.writeJsonSync(configPath, { common: { load_mode: 'none' }, aidaptiv })
+      await reconcileSsdOffloadConfig(configPath, serviceDir, undefined, unknown)
+      expect(filesystem.readJsonSync(configPath).common).toEqual({ load_mode: 'none' })
+    })
+
+    it('drops mmap: true, which is what load_mode defaults to', async () => {
+      const serviceDir = createServiceDir()
+      const configPath = getSsdOffloadConfigPath(serviceDir)
+      filesystem.ensureDirSync(serviceDir)
+      filesystem.writeJsonSync(configPath, {
+        common: { mmap: true, load_mode: 'mlock' },
+        aidaptiv: {
+          debug_log_path: serviceDir,
+          cache_kv_offload_gb: -1,
+          vram_experts_cached_gb: -1,
+        },
+      })
+
+      await reconcileSsdOffloadConfig(configPath, serviceDir)
+
+      expect(filesystem.readJsonSync(configPath).common).toEqual({ load_mode: 'mlock' })
+    })
+
+    it('seeds a config the current build starts on', () => {
+      const serviceDir = createServiceDir()
+      const configPath = getSsdOffloadConfigPath(serviceDir)
+      ensureSsdOffloadConfigFileSync(serviceDir, configPath)
+      const { common } = filesystem.readJsonSync(configPath)
+      expect(common.load_mode).toBe('none')
+      expect(common.mmap).toBeUndefined()
+    })
+
     it('renames the legacy offload key and keeps unknown keys', async () => {
       const serviceDir = createServiceDir()
       const configPath = getSsdOffloadConfigPath(serviceDir)
@@ -398,6 +466,21 @@ describe('llamaCppPhison helpers', () => {
   })
 })
 
+describe('withoutLoadFlags', () => {
+  it('drops the load flags NXWXB309 refuses and keeps everything else', () => {
+    expect(
+      withoutLoadFlags(['--gpu-layers', '999', '--no-mmap', '-fa', 'on', '--mlock', '--mmap']),
+    ).toEqual({
+      args: ['--gpu-layers', '999', '-fa', 'on'],
+      dropped: ['--no-mmap', '--mlock', '--mmap'],
+    })
+    expect(withoutLoadFlags(['--load-mode', 'none'])).toEqual({
+      args: ['--load-mode', 'none'],
+      dropped: [],
+    })
+  })
+})
+
 describe('aiDAPTIV build identity', () => {
   it('reads the build the download URL ships', () => {
     expect(
@@ -406,6 +489,11 @@ describe('aiDAPTIV build identity', () => {
       ),
     ).toBe('NXWXB308.0')
     expect(ssdOffloadBuildFromUrl()).toMatch(/^NX[A-Z0-9]+\.\d+$/)
+  })
+
+  it('ships the build its llama-server.exe reports, so an install already on it is left alone', () => {
+    // ProductVersion of llama-server.exe in the shipped package; update it with the link.
+    expect(ssdOffloadBuildFromUrl()).toBe(ssdOffloadBuildFromProductVersion('NXWXB309.0 / b12359'))
   })
 
   it('reads the build stamped on llama-server.exe', () => {
